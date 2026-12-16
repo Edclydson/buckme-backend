@@ -1,0 +1,27 @@
+spring:
+  application:
+    name: buckme-api
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5434/buckme}
+    username: ${DB_USER:buckme}
+    password: ${DB_PASS:buckme_leonida_2026}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: false
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+server:
+  port: ${PORT:8080}
+
+buckme:
+  jwt:
+    secret: ${JWT_SECRET:BuckMeLeonidaViceCityUltraSecretKey2026ChangeInProd!!}
+    expiration-ms: ${JWT_EXPIRATION_MS:86400000}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:4200,http://localhost:8081,http://127.0.0.1:4200}
