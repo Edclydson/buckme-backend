@@ -18,7 +18,7 @@ public class VirtualCard {
     @JoinColumn(name = "account_id", nullable = false, unique = true)
     private Account account;
 
-    @Column(name = "holder_name", nullable = false, length = 80)
+    @Column(name = "holder_name", nullable = false, length = 120)
     private String holderName;
 
     @Column(name = "card_number", nullable = false, unique = true, length = 19)

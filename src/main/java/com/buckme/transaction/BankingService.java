@@ -17,6 +17,7 @@ import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -46,37 +47,27 @@ public class BankingService {
         BigDecimal amount = normalizeAmount(request.amount());
         String cleanKey = normalizeIdempotencyKey(idempotencyKey, senderUserId);
 
-        if (cleanKey != null) {
-            Optional<Transaction> existing = transactionRepository.findByIdempotencyKey(cleanKey);
-            if (existing.isPresent()) {
-                Account senderAcc = accountRepository.findByUserIdWithUser(senderUserId)
-                        .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
-                return new TransactionDtos.OperationResultResponse(toItem(existing.get()), AccountService.toSummary(senderAcc), false, "transfer");
-            }
-        }
-
-        Account senderRef = accountRepository.findByUserIdWithUser(senderUserId)
+        UUID senderId = accountRepository.findIdByUserId(senderUserId)
                 .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
 
         String recipientInput = request.recipient().trim();
         String cleanedTag = AuthService.sanitizeTag(recipientInput);
-        Account recipientRef = accountRepository.findByUserBuckTagOrEmail(cleanedTag)
-                .or(() -> accountRepository.findByUserBuckTagOrEmail(recipientInput))
+        UUID recipientId = accountRepository.findIdByUserBuckTagOrEmail(cleanedTag)
+                .or(() -> accountRepository.findIdByUserBuckTagOrEmail(recipientInput))
                 .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "RECIPIENT_NOT_FOUND", "No BuckMe user found for '" + recipientInput + "'."));
 
-        if (senderRef.getId().equals(recipientRef.getId())) {
+        if (senderId.equals(recipientId)) {
             throw new BuckMeException(HttpStatus.BAD_REQUEST, "SELF_TRANSFER", "You can't BuckPix yourself. Use 'Buck Yourself' to stash money in Family Savings!");
         }
 
-        // Deterministic lock order prevents deadlocks on concurrent bidirectional transfers
-        Account sender;
-        Account recipient;
-        if (senderRef.getId().compareTo(recipientRef.getId()) < 0) {
-            sender = lockAccount(senderRef.getId());
-            recipient = lockAccount(recipientRef.getId());
-        } else {
-            recipient = lockAccount(recipientRef.getId());
-            sender = lockAccount(senderRef.getId());
+        lockInOrder(senderId, recipientId);
+        Account sender = lockAccount(senderId);
+        Account recipient = lockAccount(recipientId);
+
+        Optional<Transaction> replayed = findReplay(cleanKey, TransactionType.BUCKPIX_SENT, amount, recipientId);
+        if (replayed.isPresent()) {
+            boolean wasPending = pendingRepository.existsByOriginTransactionId(replayed.get().getId());
+            return new TransactionDtos.OperationResultResponse(toItem(replayed.get()), AccountService.toSummary(sender), false, "transfer", wasPending);
         }
 
         if (sender.getCheckingBalance().compareTo(amount) < 0) {
@@ -84,22 +75,13 @@ public class BankingService {
         }
 
         BigDecimal recipientNewBalance = recipient.getCheckingBalance().add(amount);
-        if (recipientNewBalance.compareTo(recipient.getTier().getCheckingLimit()) > 0) {
-            throw new BuckMeException(
-                    HttpStatus.UNPROCESSABLE_ENTITY,
-                    "RECIPIENT_LIMIT_EXCEEDED",
-                    "@" + recipient.getUser().getBuckTag() + "'s Checking account hit its tier cap ($" + recipient.getTier().getCheckingLimit() + ")."
-            );
-        }
+        boolean pending = recipientNewBalance.compareTo(recipient.getTier().getCheckingLimit()) > 0;
 
         BigDecimal senderNewBalance = sender.getCheckingBalance().subtract(amount);
         sender.setCheckingBalance(senderNewBalance);
-        recipient.setCheckingBalance(recipientNewBalance);
 
         Instant now = Instant.now();
-        String memo = (request.description() == null || request.description().isBlank())
-                ? "BuckPix transfer"
-                : request.description().trim();
+        String memo = memoOrDefault(request.description(), "BuckPix transfer");
 
         Transaction debitTx = new Transaction(
                 UUID.randomUUID(),
@@ -115,29 +97,47 @@ public class BankingService {
                 memo,
                 now
         );
-        Transaction creditTx = new Transaction(
-                UUID.randomUUID(),
-                null,
-                recipient,
-                sender,
-                sender.getUser().getBuckTag(),
-                sender.getUser().getFullName(),
-                TransactionType.BUCKPIX_RECEIVED,
-                TransactionDirection.CREDIT,
-                amount,
-                recipientNewBalance,
-                memo,
-                now
-        );
+        debitTx = transactionRepository.save(debitTx);
 
-        transactionRepository.save(debitTx);
-        transactionRepository.save(creditTx);
+        if (pending) {
+            // The money has left the sender and waits here until the recipient claims or declines it
+            pendingRepository.save(new PendingTransaction(
+                    UUID.randomUUID(),
+                    recipient,
+                    debitTx,
+                    PendingTransaction.Kind.TRANSFER,
+                    sender.getUser().getFullName(),
+                    sender.getUser().getBuckTag(),
+                    sender.getUser().getAvatarColor(),
+                    amount,
+                    memo,
+                    now
+            ));
+        } else {
+            recipient.setCheckingBalance(recipientNewBalance);
+            Transaction creditTx = new Transaction(
+                    UUID.randomUUID(),
+                    null,
+                    recipient,
+                    sender,
+                    sender.getUser().getBuckTag(),
+                    sender.getUser().getFullName(),
+                    TransactionType.BUCKPIX_RECEIVED,
+                    TransactionDirection.CREDIT,
+                    amount,
+                    recipientNewBalance,
+                    memo,
+                    now
+            );
+            transactionRepository.save(creditTx);
+        }
 
         return new TransactionDtos.OperationResultResponse(
                 toItem(debitTx),
                 AccountService.toSummary(sender),
                 false,
-                "transfer"
+                "transfer",
+                pending
         );
     }
 
@@ -150,17 +150,13 @@ public class BankingService {
         BigDecimal amount = normalizeAmount(request.amount());
         String cleanKey = normalizeIdempotencyKey(idempotencyKey, userId);
 
-        if (cleanKey != null) {
-            Optional<Transaction> existing = transactionRepository.findByIdempotencyKey(cleanKey);
-            if (existing.isPresent()) {
-                Account acc = accountRepository.findByUserIdWithUser(userId)
-                        .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
-                return new TransactionDtos.OperationResultResponse(toItem(existing.get()), AccountService.toSummary(acc), false, "buck_yourself");
-            }
-        }
-
         Account account = accountRepository.findByUserIdForUpdate(userId)
                 .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
+
+        Optional<Transaction> replayed = findReplay(cleanKey, TransactionType.BUCK_YOURSELF, amount, account.getId());
+        if (replayed.isPresent()) {
+            return new TransactionDtos.OperationResultResponse(toItem(replayed.get()), AccountService.toSummary(account), false, "buck_yourself");
+        }
 
         if (account.getCheckingBalance().compareTo(amount) < 0) {
             throw new BuckMeException(HttpStatus.UNPROCESSABLE_ENTITY, "INSUFFICIENT_FUNDS", "Not enough funds in Checking to Buck Yourself.");
@@ -171,9 +167,7 @@ public class BankingService {
         account.setCheckingBalance(newChecking);
         boolean tierUpgraded = account.updateSavingsAndRecalculateTier(newSavings);
 
-        String memo = (request.description() == null || request.description().isBlank())
-                ? "Buck Yourself · Family Savings deposit"
-                : request.description().trim();
+        String memo = memoOrDefault(request.description(), "Buck Yourself · Family Savings deposit");
 
         Transaction tx = new Transaction(
                 UUID.randomUUID(),
@@ -211,6 +205,11 @@ public class BankingService {
         Account account = accountRepository.findByUserIdForUpdate(userId)
                 .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
 
+        Optional<Transaction> replayed = findReplay(cleanKey, TransactionType.SAVINGS_WITHDRAW, amount, account.getId());
+        if (replayed.isPresent()) {
+            return new TransactionDtos.OperationResultResponse(toItem(replayed.get()), AccountService.toSummary(account), false, "deposit");
+        }
+
         if (account.isSavingsLocked()) {
             throw new BuckMeException(
                     HttpStatus.LOCKED,
@@ -246,7 +245,7 @@ public class BankingService {
                 TransactionDirection.CREDIT,
                 amount,
                 newChecking,
-                "Emergency withdrawal from Family Savings",
+                memoOrDefault(request.description(), "Emergency withdrawal from Family Savings"),
                 Instant.now()
         );
         transactionRepository.save(tx);
@@ -270,6 +269,11 @@ public class BankingService {
 
         Account account = accountRepository.findByUserIdForUpdate(userId)
                 .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
+
+        Optional<Transaction> replayed = findReplay(cleanKey, TransactionType.ATM_DEPOSIT, amount, null);
+        if (replayed.isPresent()) {
+            return new TransactionDtos.OperationResultResponse(toItem(replayed.get()), AccountService.toSummary(account), false, "deposit");
+        }
 
         if (account.getPocketCash().compareTo(amount) < 0) {
             throw new BuckMeException(HttpStatus.UNPROCESSABLE_ENTITY, "INSUFFICIENT_POCKET_CASH", "You don't have that much physical cash in your pocket.");
@@ -298,7 +302,7 @@ public class BankingService {
                 TransactionDirection.CREDIT,
                 amount,
                 newChecking,
-                "Cash deposited from pocket via ATM",
+                memoOrDefault(request.description(), "Cash deposited from pocket via ATM"),
                 Instant.now()
         );
         transactionRepository.save(tx);
@@ -322,6 +326,11 @@ public class BankingService {
 
         Account account = accountRepository.findByUserIdForUpdate(userId)
                 .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
+
+        Optional<Transaction> replayed = findReplay(cleanKey, TransactionType.ATM_WITHDRAW, amount, null);
+        if (replayed.isPresent()) {
+            return new TransactionDtos.OperationResultResponse(toItem(replayed.get()), AccountService.toSummary(account), false, "transfer");
+        }
 
         if (account.getCheckingBalance().compareTo(amount) < 0) {
             throw new BuckMeException(HttpStatus.UNPROCESSABLE_ENTITY, "INSUFFICIENT_FUNDS", "Insufficient Checking balance for ATM withdrawal.");
@@ -351,7 +360,7 @@ public class BankingService {
                 TransactionDirection.DEBIT,
                 amount,
                 newChecking,
-                "Cash withdrawn to pocket via ATM",
+                memoOrDefault(request.description(), "Cash withdrawn to pocket via ATM"),
                 Instant.now()
         );
         transactionRepository.save(tx);
@@ -397,7 +406,7 @@ public class BankingService {
         Page<Transaction> txPage = switch (normalizedFilter) {
             case "IN" -> transactionRepository.findByAccountIdAndTypeInOrderByCreatedAtDesc(
                     account.getId(),
-                    List.of(TransactionType.BUCKPIX_RECEIVED, TransactionType.ATM_DEPOSIT, TransactionType.SAVINGS_WITHDRAW, TransactionType.WELCOME_BONUS),
+                    List.of(TransactionType.BUCKPIX_RECEIVED, TransactionType.BUCKPIX_REFUNDED, TransactionType.ATM_DEPOSIT, TransactionType.SAVINGS_WITHDRAW, TransactionType.WELCOME_BONUS),
                     pageable
             );
             case "OUT" -> transactionRepository.findByAccountIdAndTypeInOrderByCreatedAtDesc(
@@ -461,15 +470,16 @@ public class BankingService {
 
         account.setCheckingBalance(newChecking);
         pending.markClaimed();
+        boolean refund = pending.getKind() == PendingTransaction.Kind.REFUND;
 
         Transaction tx = new Transaction(
                 UUID.randomUUID(),
                 "pending-claim-" + pending.getId(),
                 account,
-                null,
+                counterpartyOf(pending),
                 pending.getSenderTag(),
                 pending.getSenderName(),
-                TransactionType.BUCKPIX_RECEIVED,
+                refund ? TransactionType.BUCKPIX_REFUNDED : TransactionType.BUCKPIX_RECEIVED,
                 TransactionDirection.CREDIT,
                 pending.getAmount(),
                 newChecking,
@@ -486,20 +496,120 @@ public class BankingService {
         );
     }
 
+    @Transactional(readOnly = true)
+    public List<TransactionDtos.SentPendingResponse> getSentPendingTransactions(UUID userId) {
+        UUID senderId = accountRepository.findIdByUserId(userId)
+                .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
+        return pendingRepository.findOpenSentBy(senderId).stream()
+                .map(p -> new TransactionDtos.SentPendingResponse(
+                        p.getId(),
+                        p.getAccount().getUser().getFullName(),
+                        p.getAccount().getUser().getBuckTag(),
+                        p.getAccount().getUser().getAvatarColor(),
+                        p.getAmount(),
+                        p.getDescription(),
+                        p.getStatus().name(),
+                        p.getCreatedAt()
+                ))
+                .toList();
+    }
+
     @Transactional
     public void declinePendingTransaction(UUID userId, UUID pendingId) {
-        Account account = accountRepository.findByUserIdWithUser(userId)
+        UUID recipientId = accountRepository.findIdByUserId(userId)
                 .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
-        PendingTransaction pending = pendingRepository.findByIdAndAccountId(pendingId, account.getId())
-                .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "PENDING_NOT_FOUND", "Pending transaction not found."));
-        if (pending.getStatus() == PendingTransaction.Status.PENDING) {
-            pending.markDeclined();
+        // Empty for pendings that predate the origin link: nobody was debited, so there is nothing to refund
+        Optional<UUID> senderId = pendingRepository.findSenderAccountId(pendingId, recipientId);
+        if (senderId.isPresent()) {
+            lockInOrder(senderId.get(), recipientId);
+        } else {
+            lockAccount(recipientId);
         }
+
+        PendingTransaction pending = pendingRepository.findByIdAndAccountId(pendingId, recipientId)
+                .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "PENDING_NOT_FOUND", "Pending transaction not found."));
+        if (pending.getKind() == PendingTransaction.Kind.REFUND) {
+            throw new BuckMeException(HttpStatus.CONFLICT, "REFUND_NOT_DECLINABLE", "This is your own money coming back. Free up space in Checking and claim it.");
+        }
+        if (pending.getStatus() != PendingTransaction.Status.PENDING) {
+            return;
+        }
+        pending.markDeclined();
+        if (senderId.isPresent()) {
+            Account recipient = lockAccount(recipientId);
+            refund(pending, lockAccount(senderId.get()), recipient, "BuckPix declined by @" + recipient.getUser().getBuckTag());
+        }
+    }
+
+    @Transactional
+    public void cancelPendingTransaction(UUID userId, UUID pendingId) {
+        UUID senderId = accountRepository.findIdByUserId(userId)
+                .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
+        UUID recipientId = pendingRepository.findRecipientAccountId(pendingId, senderId)
+                .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "PENDING_NOT_FOUND", "Pending transaction not found."));
+        lockInOrder(senderId, recipientId);
+
+        PendingTransaction pending = pendingRepository.findByIdAndAccountId(pendingId, recipientId)
+                .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "PENDING_NOT_FOUND", "Pending transaction not found."));
+        if (pending.getStatus() == PendingTransaction.Status.CANCELLED) {
+            return;
+        }
+        if (pending.getStatus() != PendingTransaction.Status.PENDING) {
+            throw new BuckMeException(HttpStatus.CONFLICT, "ALREADY_RESOLVED", "This pending transaction was already processed.");
+        }
+        pending.markCancelled();
+        Account recipient = lockAccount(recipientId);
+        refund(pending, lockAccount(senderId), recipient, "Cancelled BuckPix to @" + recipient.getUser().getBuckTag());
+    }
+
+    /** Returns the money to the sender, or leaves it pending for them when it would exceed their Checking cap. */
+    private void refund(PendingTransaction pending, Account sender, Account recipient, String memo) {
+        Instant now = Instant.now();
+        BigDecimal senderNewBalance = sender.getCheckingBalance().add(pending.getAmount());
+        if (senderNewBalance.compareTo(sender.getTier().getCheckingLimit()) > 0) {
+            pendingRepository.save(new PendingTransaction(
+                    UUID.randomUUID(),
+                    sender,
+                    pending.getOriginTransaction(),
+                    PendingTransaction.Kind.REFUND,
+                    recipient.getUser().getFullName(),
+                    recipient.getUser().getBuckTag(),
+                    recipient.getUser().getAvatarColor(),
+                    pending.getAmount(),
+                    memo,
+                    now
+            ));
+            return;
+        }
+        sender.setCheckingBalance(senderNewBalance);
+        transactionRepository.save(new Transaction(
+                UUID.randomUUID(),
+                "pending-refund-" + pending.getId(),
+                sender,
+                recipient,
+                recipient.getUser().getBuckTag(),
+                recipient.getUser().getFullName(),
+                TransactionType.BUCKPIX_REFUNDED,
+                TransactionDirection.CREDIT,
+                pending.getAmount(),
+                senderNewBalance,
+                memo,
+                now
+        ));
+    }
+
+    private static Account counterpartyOf(PendingTransaction pending) {
+        Transaction origin = pending.getOriginTransaction();
+        if (origin == null) {
+            return null;
+        }
+        return pending.getKind() == PendingTransaction.Kind.REFUND ? origin.getCounterpartyAccount() : origin.getAccount();
     }
 
     public static TransactionDtos.PendingTransactionResponse toPendingResponse(PendingTransaction p) {
         return new TransactionDtos.PendingTransactionResponse(
                 p.getId(),
+                p.getKind().name(),
                 p.getSenderName(),
                 p.getSenderTag(),
                 p.getSenderAvatarColor(),
@@ -510,9 +620,37 @@ public class BankingService {
         );
     }
 
+    /** Deterministic lock order prevents deadlocks on concurrent operations over the same two accounts. */
+    private void lockInOrder(UUID a, UUID b) {
+        boolean aFirst = a.compareTo(b) < 0;
+        lockAccount(aFirst ? a : b);
+        lockAccount(aFirst ? b : a);
+    }
+
     private Account lockAccount(UUID accountId) {
         return accountRepository.findByIdForUpdate(accountId)
                 .orElseThrow(() -> new BuckMeException(HttpStatus.NOT_FOUND, "ACCOUNT_NOT_FOUND", "Account not found."));
+    }
+
+    /** Call only while holding the lock on the user's account, so simultaneous requests with one key are serialized. */
+    private Optional<Transaction> findReplay(String key, TransactionType type, BigDecimal amount, UUID counterpartyId) {
+        if (key == null) {
+            return Optional.empty();
+        }
+        Optional<Transaction> existing = transactionRepository.findByIdempotencyKey(key);
+        existing.ifPresent(tx -> {
+            UUID existingCounterparty = tx.getCounterpartyAccount() == null ? null : tx.getCounterpartyAccount().getId();
+            if (tx.getType() != type
+                    || tx.getAmount().compareTo(amount) != 0
+                    || !Objects.equals(existingCounterparty, counterpartyId)) {
+                throw new BuckMeException(HttpStatus.CONFLICT, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different operation.");
+            }
+        });
+        return existing;
+    }
+
+    private static String memoOrDefault(String description, String fallback) {
+        return description == null || description.isBlank() ? fallback : description.trim();
     }
 
     private static BigDecimal normalizeAmount(BigDecimal amount) {

@@ -14,7 +14,15 @@ public class PendingTransaction {
     public enum Status {
         PENDING,
         CLAIMED,
-        DECLINED
+        DECLINED,
+        CANCELLED
+    }
+
+    public enum Kind {
+        /** BuckPix waiting for room in the recipient's account. */
+        TRANSFER,
+        /** Money coming back to the original sender, waiting for room in their account. */
+        REFUND
     }
 
     @Id
@@ -23,6 +31,15 @@ public class PendingTransaction {
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "account_id", nullable = false)
     private Account account;
+
+    /** Debit that funded this pending; null only for rows that predate the link. */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "origin_transaction_id")
+    private Transaction originTransaction;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    private Kind kind;
 
     @Column(name = "sender_name", nullable = false, length = 120)
     private String senderName;
@@ -55,6 +72,8 @@ public class PendingTransaction {
     public PendingTransaction(
             UUID id,
             Account account,
+            Transaction originTransaction,
+            Kind kind,
             String senderName,
             String senderTag,
             String senderAvatarColor,
@@ -64,6 +83,8 @@ public class PendingTransaction {
     ) {
         this.id = id;
         this.account = account;
+        this.originTransaction = originTransaction;
+        this.kind = kind;
         this.senderName = senderName;
         this.senderTag = senderTag;
         this.senderAvatarColor = senderAvatarColor;
@@ -75,6 +96,8 @@ public class PendingTransaction {
 
     public UUID getId() { return id; }
     public Account getAccount() { return account; }
+    public Transaction getOriginTransaction() { return originTransaction; }
+    public Kind getKind() { return kind; }
     public String getSenderName() { return senderName; }
     public String getSenderTag() { return senderTag; }
     public String getSenderAvatarColor() { return senderAvatarColor; }
@@ -86,6 +109,11 @@ public class PendingTransaction {
 
     public void markClaimed() {
         this.status = Status.CLAIMED;
+        this.resolvedAt = Instant.now();
+    }
+
+    public void markCancelled() {
+        this.status = Status.CANCELLED;
         this.resolvedAt = Instant.now();
     }
 
