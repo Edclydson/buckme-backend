@@ -27,6 +27,22 @@ public class TransactionController {
         return bankingService.getPendingTransactions(principal.userId());
     }
 
+    @GetMapping("/pending/sent")
+    public List<TransactionDtos.SentPendingResponse> getSentPending(
+            @AuthenticationPrincipal BuckMePrincipal principal
+    ) {
+        return bankingService.getSentPendingTransactions(principal.userId());
+    }
+
+    @PostMapping("/pending/{id}/cancel")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void cancelPending(
+            @AuthenticationPrincipal BuckMePrincipal principal,
+            @PathVariable UUID id
+    ) {
+        bankingService.cancelPendingTransaction(principal.userId(), id);
+    }
+
     @PostMapping("/pending/{id}/claim")
     public TransactionDtos.OperationResultResponse claimPending(
             @AuthenticationPrincipal BuckMePrincipal principal,

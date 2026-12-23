@@ -44,8 +44,18 @@ public final class TransactionDtos {
             TransactionItemResponse transaction,
             AccountDtos.AccountSummaryResponse account,
             boolean tierUpgraded,
-            String sfxCue
-    ) {}
+            String sfxCue,
+            boolean pending
+    ) {
+        public OperationResultResponse(
+                TransactionItemResponse transaction,
+                AccountDtos.AccountSummaryResponse account,
+                boolean tierUpgraded,
+                String sfxCue
+        ) {
+            this(transaction, account, tierUpgraded, sfxCue, false);
+        }
+    }
 
     public record StatementResponse(
             List<TransactionItemResponse> items,
@@ -55,8 +65,20 @@ public final class TransactionDtos {
             int totalPages
     ) {}
 
+    public record SentPendingResponse(
+            UUID id,
+            String recipientName,
+            String recipientTag,
+            String recipientAvatarColor,
+            BigDecimal amount,
+            String description,
+            String status,
+            Instant createdAt
+    ) {}
+
     public record PendingTransactionResponse(
             UUID id,
+            String kind,
             String senderName,
             String senderTag,
             String senderAvatarColor,
